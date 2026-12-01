@@ -6,7 +6,8 @@ import datetime
 import frappe
 from frappe import _
 from frappe.model.workflow import get_workflow_name
-from frappe.query_builder.functions import Max, Min, Sum
+from frappe.query_builder import Order
+from frappe.query_builder.functions import Count, Max, Min, Sum
 from frappe.utils import (
 	add_days,
 	cint,
@@ -21,7 +22,7 @@ from frappe.utils import (
 )
 
 from erpnext.buying.doctype.supplier_scorecard.supplier_scorecard import daterange
-from erpnext.setup.doctype.employee.employee import get_holiday_list_for_employee
+from erpnext.setup.doctype.employee.employee import get_holiday_list_for_employee, is_holiday
 
 import hrms
 from hrms.api import get_current_employee_info
@@ -67,6 +68,39 @@ from frappe.model.document import Document
 
 
 class LeaveApplication(Document, PWANotificationsMixin):
+	# begin: auto-generated types
+	# This code is auto-generated. Do not modify anything in this block.
+
+	from typing import TYPE_CHECKING
+
+	if TYPE_CHECKING:
+		from frappe.types import DF
+
+		amended_from: DF.Link | None
+		color: DF.Color | None
+		company: DF.Link
+		department: DF.Link | None
+		description: DF.SmallText | None
+		employee: DF.Link
+		employee_email: DF.Data | None
+		employee_name: DF.Data | None
+		follow_via_email: DF.Check
+		from_date: DF.Date
+		half_day: DF.Check
+		half_day_date: DF.Date | None
+		leave_approver: DF.Link | None
+		leave_approver_name: DF.Data | None
+		leave_balance: DF.Float
+		leave_type: DF.Link
+		letter_head: DF.Link | None
+		naming_series: DF.Literal["HR-LAP-.YYYY.-"]
+		posting_date: DF.Date
+		salary_slip: DF.Link | None
+		status: DF.Literal["Open", "Approved", "Rejected", "Cancelled"]
+		to_date: DF.Date
+		total_leave_days: DF.Float
+	# end: auto-generated types
+
 	def get_feed(self):
 		return _("{0}: From {0} of type {1}").format(self.employee_name, self.leave_type)
 
@@ -76,6 +110,7 @@ class LeaveApplication(Document, PWANotificationsMixin):
 	def validate(self):
 		validate_active_employee(self.employee)
 		set_employee_name(self)
+		self.employee_email = get_employee_email(self.employee)
 		self.validate_dates()
 		self.validate_balance_leaves()
 		self.validate_leave_overlap()
@@ -88,13 +123,11 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		if frappe.db.get_value("Leave Type", self.leave_type, "is_optional_leave"):
 			self.validate_optional_leave()
 		self.validate_applicable_after()
+		self.validate_for_self_approval()
+		self.validate_leave_approver()
+		self.set_leave_approver_name()
 
 	def on_update(self):
-		if self.status == "Open" and self.docstatus < 1:
-			# notify leave approver about creation
-			if frappe.db.get_single_value("HR Settings", "send_leave_notification"):
-				self.notify_leave_approver()
-
 		share_doc_with_approver(self, self.leave_approver)
 		self.publish_update()
 		self.notify_approval_status()
@@ -105,11 +138,6 @@ class LeaveApplication(Document, PWANotificationsMixin):
 
 		self.validate_back_dated_application()
 		self.update_attendance()
-		self.validate_for_self_approval()
-
-		# notify leave applier about approval
-		if frappe.db.get_single_value("HR Settings", "send_leave_notification"):
-			self.notify_employee()
 
 		self.create_leave_ledger_entry()
 		# create a reverse ledger entry for backdated leave applications for whom expiry entry already exists
@@ -129,15 +157,14 @@ class LeaveApplication(Document, PWANotificationsMixin):
 
 	def before_cancel(self):
 		self.status = "Cancelled"
+		# refresh in case the employee's email changed since this was last saved
+		self.employee_email = get_employee_email(self.employee)
 
 	def on_discard(self):
 		self.db_set("status", "Cancelled")
 
 	def on_cancel(self):
 		self.create_leave_ledger_entry(submit=False)
-		# notify leave applier about cancellation
-		if frappe.db.get_single_value("HR Settings", "send_leave_notification"):
-			self.notify_employee()
 		self.cancel_attendance()
 
 		self.publish_update()
@@ -155,18 +182,11 @@ class LeaveApplication(Document, PWANotificationsMixin):
 			leave_type = frappe.get_doc("Leave Type", self.leave_type)
 			if leave_type.applicable_after > 0:
 				date_of_joining = frappe.db.get_value("Employee", self.employee, "date_of_joining")
-				leave_days = get_approved_leaves_for_period(
-					self.employee, False, date_of_joining, self.from_date
-				)
 				number_of_days = date_diff(getdate(self.from_date), date_of_joining)
 				if number_of_days >= 0:
-					holidays = 0
-					if not frappe.db.get_value("Leave Type", self.leave_type, "include_holiday"):
-						holidays = get_holidays(self.employee, date_of_joining, self.from_date)
-					number_of_days = number_of_days - leave_days - holidays
 					if number_of_days < leave_type.applicable_after:
 						frappe.throw(
-							_("{0} applicable after {1} working days").format(
+							_("{0} applicable after {1} calendar days").format(
 								self.leave_type, leave_type.applicable_after
 							)
 						)
@@ -197,15 +217,7 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		if self.from_date and self.to_date and (getdate(self.to_date) < getdate(self.from_date)):
 			frappe.throw(_("To date cannot be before from date"))
 
-		if (
-			self.half_day
-			and self.half_day_date
-			and (
-				getdate(self.half_day_date) < getdate(self.from_date)
-				or getdate(self.half_day_date) > getdate(self.to_date)
-			)
-		):
-			frappe.throw(_("Half Day Date should be between From Date and To Date"))
+		self.validate_half_day_date()
 
 		if not is_lwp(self.leave_type):
 			self.validate_dates_across_allocation()
@@ -249,13 +261,18 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		return allocation_based_on_from_date, allocation_based_on_to_date
 
 	def validate_back_dated_application(self):
-		future_allocation = frappe.db.sql(
-			"""select name, from_date from `tabLeave Allocation`
-			where employee=%s and leave_type=%s and docstatus=1 and from_date > %s
-			and carry_forward=1""",
-			(self.employee, self.leave_type, self.to_date),
-			as_dict=1,
-		)
+		LeaveAllocation = frappe.qb.DocType("Leave Allocation")
+		future_allocation = (
+			frappe.qb.from_(LeaveAllocation)
+			.select(LeaveAllocation.name, LeaveAllocation.from_date)
+			.where(
+				(LeaveAllocation.employee == self.employee)
+				& (LeaveAllocation.leave_type == self.leave_type)
+				& (LeaveAllocation.docstatus == 1)
+				& (LeaveAllocation.from_date > self.to_date)
+				& (LeaveAllocation.carry_forward == 1)
+			)
+		).run(as_dict=1)
 
 		if future_allocation:
 			frappe.throw(
@@ -350,12 +367,17 @@ class LeaveApplication(Document, PWANotificationsMixin):
 
 	def cancel_attendance(self):
 		if self.docstatus == 2:
-			attendance = frappe.db.sql(
-				"""select name from `tabAttendance` where employee = %s\
-				and (attendance_date between %s and %s) and docstatus < 2 and status in ('On Leave', 'Half Day')""",
-				(self.employee, self.from_date, self.to_date),
-				as_dict=1,
-			)
+			Attendance = frappe.qb.DocType("Attendance")
+			attendance = (
+				frappe.qb.from_(Attendance)
+				.select(Attendance.name)
+				.where(
+					(Attendance.employee == self.employee)
+					& (Attendance.attendance_date.between(self.from_date, self.to_date))
+					& (Attendance.docstatus < 2)
+					& (Attendance.status.isin(["On Leave", "Half Day"]))
+				)
+			).run(as_dict=1)
 			for name in attendance:
 				frappe.db.set_value("Attendance", name, "docstatus", 2)
 
@@ -363,15 +385,21 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		if not frappe.db.get_value("Leave Type", self.leave_type, "is_lwp"):
 			return
 
-		last_processed_pay_slip = frappe.db.sql(
-			"""
-			select start_date, end_date from `tabSalary Slip`
-			where docstatus = 1 and employee = %s
-			and ((%s between start_date and end_date) or (%s between start_date and end_date))
-			order by creation desc limit 1
-		""",
-			(self.employee, self.to_date, self.from_date),
-		)
+		SalarySlip = frappe.qb.DocType("Salary Slip")
+		last_processed_pay_slip = (
+			frappe.qb.from_(SalarySlip)
+			.select(SalarySlip.start_date, SalarySlip.end_date)
+			.where(
+				(SalarySlip.docstatus == 1)
+				& (SalarySlip.employee == self.employee)
+				& (
+					((SalarySlip.start_date <= self.to_date) & (self.to_date <= SalarySlip.end_date))
+					| ((SalarySlip.start_date <= self.from_date) & (self.from_date <= SalarySlip.end_date))
+				)
+			)
+			.orderby(SalarySlip.creation, order=Order.desc)
+			.limit(1)
+		).run()
 
 		if last_processed_pay_slip:
 			frappe.throw(
@@ -405,6 +433,7 @@ class LeaveApplication(Document, PWANotificationsMixin):
 
 	def validate_balance_leaves(self):
 		precision = cint(frappe.db.get_single_value("System Settings", "float_precision")) or 2
+		leave_application = None if self.is_new() else self.name
 
 		if self.from_date and self.to_date:
 			self.total_leave_days = get_number_of_leave_days(
@@ -414,6 +443,7 @@ class LeaveApplication(Document, PWANotificationsMixin):
 				self.to_date,
 				self.half_day,
 				self.half_day_date,
+				leave_application=leave_application,
 			)
 
 			if self.total_leave_days <= 0:
@@ -431,6 +461,7 @@ class LeaveApplication(Document, PWANotificationsMixin):
 					self.to_date,
 					consider_all_leaves_in_the_allocation_period=True,
 					for_consumption=True,
+					leave_application=leave_application,
 				)
 				leave_balance_for_consumption = flt(
 					leave_balance.get("leave_balance_for_consumption"), precision
@@ -470,24 +501,33 @@ class LeaveApplication(Document, PWANotificationsMixin):
 			# hack! if name is null, it could cause problems with !=
 			self.name = "New Leave Application"
 
-		for d in frappe.db.sql(
-			"""
-			select
-				name, leave_type, posting_date, from_date, to_date, total_leave_days, half_day_date
-			from `tabLeave Application`
-			where employee = %(employee)s and docstatus < 2 and status in ('Open', 'Approved')
-			and to_date >= %(from_date)s and from_date <= %(to_date)s
-			and name != %(name)s""",
-			{
-				"employee": self.employee,
-				"from_date": self.from_date,
-				"to_date": self.to_date,
-				"name": self.name,
-			},
-			as_dict=1,
-		):
+		LeaveApplication = frappe.qb.DocType("Leave Application")
+		overlapping_applications = (
+			frappe.qb.from_(LeaveApplication)
+			.select(
+				LeaveApplication.name,
+				LeaveApplication.leave_type,
+				LeaveApplication.posting_date,
+				LeaveApplication.from_date,
+				LeaveApplication.to_date,
+				LeaveApplication.total_leave_days,
+				LeaveApplication.half_day,
+				LeaveApplication.half_day_date,
+			)
+			.where(
+				(LeaveApplication.employee == self.employee)
+				& (LeaveApplication.docstatus < 2)
+				& (LeaveApplication.status.isin(["Open", "Approved"]))
+				& (LeaveApplication.to_date >= self.from_date)
+				& (LeaveApplication.from_date <= self.to_date)
+				& (LeaveApplication.name != self.name)
+			)
+		).run(as_dict=1)
+
+		for d in overlapping_applications:
 			if (
 				cint(self.half_day) == 1
+				and cint(d.half_day) == 1
 				and getdate(self.half_day_date) == getdate(d.half_day_date)
 				and (
 					flt(self.total_leave_days) == 0.5
@@ -509,16 +549,19 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		frappe.throw(msg, OverlapError)
 
 	def get_total_leaves_on_half_day(self):
-		leave_count_on_half_day_date = frappe.db.sql(
-			"""select count(name) from `tabLeave Application`
-			where employee = %(employee)s
-			and docstatus < 2
-			and status in ('Open', 'Approved')
-			and half_day = 1
-			and half_day_date = %(half_day_date)s
-			and name != %(name)s""",
-			{"employee": self.employee, "half_day_date": self.half_day_date, "name": self.name},
-		)[0][0]
+		LeaveApplication = frappe.qb.DocType("Leave Application")
+		leave_count_on_half_day_date = (
+			frappe.qb.from_(LeaveApplication)
+			.select(Count(LeaveApplication.name))
+			.where(
+				(LeaveApplication.employee == self.employee)
+				& (LeaveApplication.docstatus < 2)
+				& (LeaveApplication.status.isin(["Open", "Approved"]))
+				& (LeaveApplication.half_day == 1)
+				& (LeaveApplication.half_day_date == self.half_day_date)
+				& (LeaveApplication.name != self.name)
+			)
+		).run()[0][0]
 
 		return leave_count_on_half_day_date * 0.5
 
@@ -656,83 +699,6 @@ class LeaveApplication(Document, PWANotificationsMixin):
 		if self.half_day == 0:
 			self.half_day_date = None
 
-	def notify_employee(self):
-		employee_email = get_employee_email(self.employee)
-
-		if not employee_email:
-			return
-
-		parent_doc = frappe.get_doc("Leave Application", self.name)
-		args = parent_doc.as_dict()
-
-		template = frappe.db.get_single_value("HR Settings", "leave_status_notification_template")
-		if not template:
-			frappe.msgprint(_("Please set default template for Leave Status Notification in HR Settings."))
-			return
-		email_template = frappe.get_doc("Email Template", template)
-		subject = frappe.render_template(email_template.subject, args)
-		message = frappe.render_template(email_template.response_, args)
-
-		self.notify(
-			{
-				# for post in messages
-				"message": message,
-				"message_to": employee_email,
-				# for email
-				"subject": subject,
-				"notify": "employee",
-			}
-		)
-
-	def notify_leave_approver(self):
-		if self.leave_approver:
-			parent_doc = frappe.get_doc("Leave Application", self.name)
-			args = parent_doc.as_dict()
-
-			template = frappe.db.get_single_value("HR Settings", "leave_approval_notification_template")
-			if not template:
-				frappe.msgprint(
-					_("Please set default template for Leave Approval Notification in HR Settings.")
-				)
-				return
-			email_template = frappe.get_doc("Email Template", template)
-			subject = frappe.render_template(email_template.subject, args)
-			message = frappe.render_template(email_template.response_, args)
-
-			self.notify(
-				{
-					# for post in messages
-					"message": message,
-					"message_to": self.leave_approver,
-					# for email
-					"subject": subject,
-				}
-			)
-
-	def notify(self, args):
-		args = frappe._dict(args)
-		# args -> message, message_to, subject
-		if cint(self.follow_via_email):
-			contact = args.message_to
-			if not isinstance(contact, list):
-				if not args.notify == "employee":
-					contact = frappe.get_doc("User", contact).email or contact
-
-			sender = dict()
-			sender["email"] = frappe.get_doc("User", frappe.session.user).email
-			sender["full_name"] = get_fullname(sender["email"])
-
-			try:
-				frappe.sendmail(
-					recipients=contact,
-					sender=sender["email"],
-					subject=args.subject,
-					message=args.message,
-				)
-				frappe.msgprint(_("Email sent to {0}").format(contact))
-			except frappe.OutgoingEmailError:
-				pass
-
 	def create_leave_ledger_entry(self, submit=True):
 		if self.status != "Approved" and submit:
 			return
@@ -757,7 +723,9 @@ class LeaveApplication(Document, PWANotificationsMixin):
 					from_date=self.from_date,
 					to_date=self.to_date,
 					is_lwp=lwp,
-					holiday_list=get_holiday_list_for_employee(self.employee, raise_exception=raise_exception)
+					holiday_list=get_holiday_list_for_employee(
+						self.employee, raise_exception=raise_exception, as_on=self.from_date
+					)
 					or "",
 				)
 				create_leave_ledger_entry(self, args, submit)
@@ -818,20 +786,33 @@ class LeaveApplication(Document, PWANotificationsMixin):
 			self.half_day_date,
 		)
 
-		args = dict(
-			is_lwp=lwp,
-			holiday_list=get_holiday_list_for_employee(self.employee, raise_exception=raise_exception) or "",
-		)
+		args = dict(is_lwp=lwp)
 
 		if leaves_in_first_alloc:
 			args.update(
-				dict(from_date=self.from_date, to_date=first_alloc_end, leaves=leaves_in_first_alloc * -1)
+				dict(
+					from_date=self.from_date,
+					to_date=first_alloc_end,
+					leaves=leaves_in_first_alloc * -1,
+					holiday_list=get_holiday_list_for_employee(
+						self.employee, raise_exception=raise_exception, as_on=self.from_date
+					)
+					or "",
+				)
 			)
 			create_leave_ledger_entry(self, args, submit)
 
 		if leaves_in_second_alloc:
 			args.update(
-				dict(from_date=second_alloc_start, to_date=self.to_date, leaves=leaves_in_second_alloc * -1)
+				dict(
+					from_date=second_alloc_start,
+					to_date=self.to_date,
+					leaves=leaves_in_second_alloc * -1,
+					holiday_list=get_holiday_list_for_employee(
+						self.employee, raise_exception=raise_exception, as_on=second_alloc_start
+					)
+					or "",
+				)
 			)
 			create_leave_ledger_entry(self, args, submit)
 
@@ -849,7 +830,9 @@ class LeaveApplication(Document, PWANotificationsMixin):
 				to_date=expiry_date,
 				leaves=leaves * -1,
 				is_lwp=lwp,
-				holiday_list=get_holiday_list_for_employee(self.employee, raise_exception=raise_exception)
+				holiday_list=get_holiday_list_for_employee(
+					self.employee, raise_exception=raise_exception, as_on=self.from_date
+				)
 				or "",
 			)
 			create_leave_ledger_entry(self, args, submit)
@@ -861,8 +844,31 @@ class LeaveApplication(Document, PWANotificationsMixin):
 			)
 
 			if leaves:
-				args.update(dict(from_date=start_date, to_date=self.to_date, leaves=leaves * -1))
+				args = dict(
+					from_date=start_date,
+					to_date=self.to_date,
+					leaves=leaves * -1,
+					is_lwp=lwp,
+					holiday_list=get_holiday_list_for_employee(
+						self.employee, raise_exception=raise_exception, as_on=start_date
+					)
+					or "",
+				)
 				create_leave_ledger_entry(self, args, submit)
+
+	def validate_leave_approver(self):
+		if (
+			self.docstatus != 2
+			and not self.leave_approver
+			and frappe.db.get_single_value("HR Settings", "leave_approver_mandatory_in_leave_application")
+		):
+			frappe.throw(_("Leave Approver is mandatory"))
+
+	def set_leave_approver_name(self):
+		if not self.leave_approver:
+			self.leave_approver_name = None
+		elif not self.leave_approver_name or self.has_value_changed("leave_approver"):
+			self.leave_approver_name = get_fullname(self.leave_approver)
 
 	def validate_for_self_approval(self):
 		self_leave_approval_not_allowed = frappe.db.get_single_value(
@@ -873,6 +879,7 @@ class LeaveApplication(Document, PWANotificationsMixin):
 			self_leave_approval_not_allowed
 			and employee_user == frappe.session.user
 			and not get_workflow_name("Leave Application")
+			and self.status == "Approved"
 		):
 			frappe.throw(_("Self-approval for leaves is not allowed"))
 
@@ -881,6 +888,17 @@ class LeaveApplication(Document, PWANotificationsMixin):
 			"self_leave_approval_not_allowed",
 			frappe.db.get_single_value("HR Settings", "prevent_self_leave_approval"),
 		)
+
+	@frappe.whitelist()
+	def validate_half_day_date(self) -> bool:
+		if not self.half_day:
+			return
+
+		if is_holiday(employee=self.employee, date=self.half_day_date):
+			frappe.throw(_("Half Day Date cannot be a holiday"))
+
+		if not (getdate(self.from_date) <= getdate(self.half_day_date) <= getdate(self.to_date)):
+			frappe.throw(_("Half Day Date should be between From Date and To Date"))
 
 
 def get_allocation_expiry_for_cf_leaves(
@@ -906,6 +924,28 @@ def get_allocation_expiry_for_cf_leaves(
 
 
 @frappe.whitelist()
+def get_leave_metrics_and_details(
+	employee: str,
+	leave_type: str,
+	from_date: datetime.date,
+	to_date: datetime.date,
+	half_day: int | str | None = None,
+	half_day_date: datetime.date | str | None = None,
+) -> dict:
+	frappe.has_permission("Employee", "read", employee, throw=True)
+	number_of_leave_days = get_number_of_leave_days(
+		employee, leave_type, from_date, to_date, half_day, half_day_date
+	)
+
+	details = get_leave_details(employee, from_date)
+
+	return {
+		"number_of_leave_days": number_of_leave_days,
+		"leave_allocation": details["leave_allocation"],
+	}
+
+
+@frappe.whitelist()
 def get_number_of_leave_days(
 	employee: str,
 	leave_type: str,
@@ -914,29 +954,38 @@ def get_number_of_leave_days(
 	half_day: int | str | None = None,
 	half_day_date: datetime.date | str | None = None,
 	holiday_list: str | None = None,
+	leave_application: str | None = None,
 ) -> float:
 	"""Returns number of leave days between 2 dates after considering half day and holidays
 	(Based on the include_holiday setting in Leave Type)"""
-	number_of_days = 0
+	validate_leave_access(employee, leave_application)
+	number_of_days = date_diff(to_date, from_date) + 1
+
 	if cint(half_day) == 1:
-		if getdate(from_date) == getdate(to_date):
-			number_of_days = 0.5
-		elif half_day_date and getdate(from_date) <= getdate(half_day_date) <= getdate(to_date):
-			number_of_days = date_diff(to_date, from_date) + 0.5
-		else:
-			number_of_days = date_diff(to_date, from_date) + 1
-	else:
-		number_of_days = date_diff(to_date, from_date) + 1
+		is_valid_half_day = (
+			half_day_date
+			and getdate(from_date) <= getdate(half_day_date) <= getdate(to_date)
+			and not is_holiday(employee=employee, date=half_day_date)
+		)
+		if is_valid_half_day:
+			number_of_days -= 0.5
 
 	if not frappe.db.get_value("Leave Type", leave_type, "include_holiday"):
 		number_of_days = flt(number_of_days) - flt(
-			get_holidays(employee, from_date, to_date, holiday_list=holiday_list)
+			get_holidays(employee, from_date, to_date, leave_application=leave_application)
 		)
 	return number_of_days
 
 
 @frappe.whitelist()
-def get_leave_details(employee, date, for_salary_slip=False):
+def get_leave_details(
+	employee: str,
+	date: str | datetime.date,
+	for_salary_slip: bool = False,
+	leave_application: str | None = None,
+) -> dict:
+	validate_leave_access(employee, leave_application)
+
 	allocation_records = get_leave_allocation_records(employee, date)
 	leave_allocation = {}
 	precision = cint(frappe.db.get_single_value("System Settings", "float_precision")) or 2
@@ -950,6 +999,7 @@ def get_leave_details(employee, date, for_salary_slip=False):
 			date,
 			to_date=to_date,
 			consider_all_leaves_in_the_allocation_period=False if for_salary_slip else True,
+			leave_application=leave_application,
 		)
 
 		leaves_taken = get_leaves_for_period(employee, d, allocation.from_date, to_date) * -1
@@ -969,7 +1019,7 @@ def get_leave_details(employee, date, for_salary_slip=False):
 
 	return {
 		"leave_allocation": leave_allocation,
-		"leave_approver": get_leave_approver(employee),
+		"leave_approver": get_employee_leave_approver(employee),
 		"lwps": lwp,
 	}
 
@@ -982,7 +1032,8 @@ def get_leave_balance_on(
 	to_date: datetime.date | None = None,
 	consider_all_leaves_in_the_allocation_period: bool = False,
 	for_consumption: bool = False,
-):
+	leave_application: str | None = None,
+) -> dict[str, float]:
 	"""
 	Returns leave balance till date
 	:param employee: employee name
@@ -995,7 +1046,10 @@ def get_leave_balance_on(
 	        in this case leave_balance = 10 but leave_balance_for_consumption = 1
 	        if True, returns a dict eg: {'leave_balance': 10, 'leave_balance_for_consumption': 1}
 	        else, returns leave_balance (in this case 10)
+	:param leave_application: leave application name, used to allow access for users who can read this
+	        specific leave application even without Employee read permission
 	"""
+	validate_leave_access(employee, leave_application)
 
 	if not to_date:
 		to_date = nowdate()
@@ -1232,6 +1286,11 @@ def get_leaves_for_period(
 			leave_days += leave_entry.leaves
 
 		elif leave_entry.transaction_type == "Leave Application":
+			if inclusive_period:
+				# use the ledger's recorded value instead of recomputing it
+				leave_days += leave_entry.leaves
+				continue
+
 			if leave_entry.from_date < getdate(from_date):
 				leave_entry.from_date = from_date
 			if leave_entry.to_date > getdate(to_date):
@@ -1264,39 +1323,56 @@ def get_leaves_for_period(
 
 def get_leave_entries(employee, leave_type, from_date, to_date):
 	"""Returns leave entries between from_date and to_date."""
-	return frappe.db.sql(
-		"""
-		SELECT
-			employee, leave_type, from_date, to_date, leaves, transaction_name, transaction_type, holiday_list,
-			is_carry_forward, is_expired
-		FROM `tabLeave Ledger Entry`
-		WHERE employee=%(employee)s AND leave_type=%(leave_type)s
-			AND docstatus=1
-			AND (leaves<0
-				OR is_expired=1)
-			AND (from_date between %(from_date)s AND %(to_date)s
-				OR to_date between %(from_date)s AND %(to_date)s
-				OR (from_date < %(from_date)s AND to_date > %(to_date)s))
-	""",
-		{"from_date": from_date, "to_date": to_date, "employee": employee, "leave_type": leave_type},
-		as_dict=1,
-	)
+	Ledger = frappe.qb.DocType("Leave Ledger Entry")
+	return (
+		frappe.qb.from_(Ledger)
+		.select(
+			Ledger.employee,
+			Ledger.leave_type,
+			Ledger.from_date,
+			Ledger.to_date,
+			Ledger.leaves,
+			Ledger.transaction_name,
+			Ledger.transaction_type,
+			Ledger.holiday_list,
+			Ledger.is_carry_forward,
+			Ledger.is_expired,
+		)
+		.where(
+			(Ledger.employee == employee)
+			& (Ledger.leave_type == leave_type)
+			& (Ledger.docstatus == 1)
+			& ((Ledger.leaves < 0) | (Ledger.is_expired == 1))
+			& (
+				Ledger.from_date[from_date:to_date]
+				| Ledger.to_date[from_date:to_date]
+				| ((Ledger.from_date < from_date) & (Ledger.to_date > to_date))
+			)
+		)
+	).run(as_dict=1)
 
 
 @frappe.whitelist()
-def get_holidays(employee, from_date, to_date, holiday_list=None):
+def get_holidays(
+	employee: str,
+	from_date: str | datetime.date,
+	to_date: str | datetime.date,
+	leave_application: str | None = None,
+) -> int:
 	"""get holidays between two dates for the given employee"""
+	validate_leave_access(employee, leave_application)
 	holidays = get_holiday_dates_between_range(employee, from_date, to_date)
 	return len(holidays)
 
 
 def is_lwp(leave_type):
-	lwp = frappe.db.sql("select is_lwp from `tabLeave Type` where name = %s", leave_type)
+	LeaveType = frappe.qb.DocType("Leave Type")
+	lwp = (frappe.qb.from_(LeaveType).select(LeaveType.is_lwp).where(LeaveType.name == leave_type)).run()
 	return lwp and cint(lwp[0][0]) or 0
 
 
 @frappe.whitelist()
-def get_events(start, end, filters=None):
+def get_events(start: str, end: str, filters: str | None = None) -> list[dict]:
 	import json
 
 	filters = json.loads(filters)
@@ -1394,16 +1470,9 @@ def add_block_dates(events, start, end, employee, company):
 
 
 def add_holidays(events, start, end, employee, company):
-	applicable_holiday_list = get_holiday_list_for_employee(employee, company)
-	if not applicable_holiday_list:
-		return
+	from hrms.hr.utils import get_holidays_for_employee
 
-	for holiday in frappe.db.sql(
-		"""select name, holiday_date, description
-		from `tabHoliday` where parent=%s and holiday_date between %s and %s""",
-		(applicable_holiday_list, start, end),
-		as_dict=True,
-	):
+	for holiday in get_holidays_for_employee(employee, start, end, raise_exception=False):
 		events.append(
 			{
 				"doctype": "Holiday",
@@ -1417,7 +1486,7 @@ def add_holidays(events, start, end, employee, company):
 
 
 @frappe.whitelist()
-def get_mandatory_approval(doctype):
+def get_mandatory_approval(doctype: str) -> str | int | bool:
 	mandatory = ""
 	if doctype == "Leave Application":
 		mandatory = frappe.db.get_single_value("HR Settings", "leave_approver_mandatory_in_leave_application")
@@ -1473,7 +1542,12 @@ def get_approved_leaves_for_period(employee, leave_type, from_date, to_date):
 
 
 @frappe.whitelist()
-def get_leave_approver(employee):
+def get_leave_approver(employee: str, leave_application: str | None = None) -> str:
+	validate_leave_access(employee, leave_application)
+	return get_employee_leave_approver(employee)
+
+
+def get_employee_leave_approver(employee: str) -> str:
 	leave_approver, department = frappe.db.get_value("Employee", employee, ["leave_approver", "department"])
 
 	if not leave_approver and department:
@@ -1488,3 +1562,30 @@ def get_leave_approver(employee):
 
 def on_doctype_update():
 	frappe.db.add_index("Leave Application", ["employee", "from_date", "to_date"])
+
+
+@frappe.whitelist()
+def get_leave_approver_and_mandatory(employee: str) -> dict:
+	frappe.has_permission("Employee", "read", employee, throw=True)
+	mandatory = frappe.db.get_single_value("HR Settings", "leave_approver_mandatory_in_leave_application")
+
+	return {
+		"is_mandatory": 1 if mandatory else 0,
+		"leave_approver": get_employee_leave_approver(employee),
+	}
+
+
+def validate_leave_access(employee, leave_application=None):
+	employee_user = frappe.db.get_value("Employee", employee, "user_id")
+	leave_approver = get_employee_leave_approver(employee)
+
+	if (
+		frappe.session.user not in (employee_user, leave_approver)
+		and not frappe.has_permission("Employee", "read", employee)
+		and not (
+			leave_application
+			and frappe.db.get_value("Leave Application", leave_application, "employee") == employee
+			and frappe.has_permission("Leave Application", "read", leave_application)
+		)
+	):
+		frappe.throw(_("Not permitted"), frappe.PermissionError)

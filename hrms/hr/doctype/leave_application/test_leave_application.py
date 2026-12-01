@@ -2,7 +2,7 @@
 # License: GNU General Public License v3. See license.txt
 
 import frappe
-from frappe.permissions import clear_user_permissions_for_doctype
+from frappe.permissions import add_user_permission, clear_user_permissions_for_doctype
 from frappe.utils import (
 	add_days,
 	add_months,
@@ -14,6 +14,7 @@ from frappe.utils import (
 	nowdate,
 )
 
+from erpnext.setup.doctype.employee.employee import is_holiday
 from erpnext.setup.doctype.employee.test_employee import make_employee
 
 from hrms.hr.doctype.attendance.attendance import mark_attendance
@@ -45,81 +46,16 @@ from hrms.payroll.doctype.salary_slip.test_salary_slip import (
 from hrms.tests.test_utils import add_date_to_holiday_list, get_first_sunday
 from hrms.tests.utils import HRMSTestSuite
 
-test_dependencies = ["Leave Block List"]
-
 
 class TestLeaveApplication(HRMSTestSuite):
-	@classmethod
-	def setUpClass(cls):
-		super().setUpClass()
-		cls.make_employees()
-		cls.make_leave_types()
-		cls.make_leave_allocations()
-		cls.make_leave_applications()
-
-	@classmethod
-	def make_leave_applications(cls):
-		records = [
-			{
-				"company": "_Test Company",
-				"doctype": "Leave Application",
-				"employee": "_T-Employee-00001",
-				"from_date": "2013-05-01",
-				"description": "_Test Reason",
-				"leave_type": "_Test Leave Type",
-				"posting_date": "2013-01-02",
-				"to_date": "2013-05-05",
-			},
-			{
-				"company": "_Test Company",
-				"doctype": "Leave Application",
-				"employee": "_T-Employee-00002",
-				"from_date": "2013-05-01",
-				"description": "_Test Reason",
-				"leave_type": "_Test Leave Type",
-				"posting_date": "2013-01-02",
-				"to_date": "2013-05-05",
-			},
-			{
-				"company": "_Test Company",
-				"doctype": "Leave Application",
-				"employee": "_T-Employee-00001",
-				"from_date": "2013-01-15",
-				"description": "_Test Reason",
-				"leave_type": "_Test Leave Type LWP",
-				"posting_date": "2013-01-02",
-				"to_date": "2013-01-15",
-			},
-		]
-		cls.leave_applications = []
-		for x in records:
-			if not frappe.db.exists(
-				"Leave Application", {"employee": x.get("employee"), "from_date": x.get("from_date")}
-			):
-				cls.leave_applications.append(frappe.get_doc(x).insert())
-			else:
-				cls.leave_applications.append(
-					frappe.get_doc(
-						"Leave Application", {"employee": x.get("employee"), "from_date": x.get("from_date")}
-					)
-				)
-
 	def setUp(self):
-		for dt in [
-			"Leave Application",
-			"Leave Allocation",
-			"Salary Slip",
-			"Leave Ledger Entry",
-			"Leave Period",
-			"Leave Policy Assignment",
-		]:
-			frappe.db.delete(dt)
-
 		frappe.set_user("Administrator")
-
 		employee = get_employee()
-		frappe.db.delete("Attendance", {"employee": employee.name})
-		frappe.db.set_value("Employee", employee.name, "holiday_list", "")
+		self.leave_application = frappe.get_value(
+			"Leave Application",
+			{"employee": employee.name, "from_date": "2013-05-01", "leave_type": "_Test Leave Type"},
+			"name",
+		)
 
 		from_date = get_year_start(getdate())
 		to_date = get_year_ending(getdate())
@@ -129,35 +65,28 @@ class TestLeaveApplication(HRMSTestSuite):
 			"Holiday List w/o Weekly Offs", from_date=from_date, to_date=to_date, add_weekly_offs=False
 		)
 
-		if not frappe.db.exists("Leave Type", "_Test Leave Type"):
-			frappe.get_doc(
-				dict(leave_type_name="_Test Leave Type", doctype="Leave Type", include_holiday=True)
-			).insert()
-
-	def tearDown(self):
-		frappe.set_user("Administrator")
-
 	def _clear_roles(self):
-		frappe.db.sql(
-			"""delete from `tabHas Role` where parent in
-			('test@example.com', 'test1@example.com', 'test2@example.com')"""
-		)
-
-	def _clear_applications(self):
-		frappe.db.sql("""delete from `tabLeave Application`""")
+		has_role = frappe.qb.DocType("Has Role")
+		frappe.qb.from_(has_role).delete().where(
+			has_role.parent.isin(["test@example.com", "test1@example.com", "test2@example.com"])
+		).run()
 
 	def get_application(self, doc):
-		application = frappe.copy_doc(doc)
+		application = frappe.copy_doc(frappe.get_doc("Leave Application", doc))
 		application.from_date = "2013-01-01"
 		application.to_date = "2013-01-05"
 		return application
 
+	def get_non_holiday_date(self, employee, date):
+		while is_holiday(employee=employee, date=date):
+			date = add_days(date, -1)
+		return date
+
 	@assign_holiday_list("Salary Slip Test Holiday List", "_Test Company")
 	def test_validate_application_across_allocations(self):
 		# Test validation for application dates when negative balance is disabled
-		frappe.delete_doc_if_exists("Leave Type", "Test Leave Validation", force=1)
 		leave_type = frappe.get_doc(
-			dict(leave_type_name="Test Leave Validation", doctype="Leave Type", allow_negative=False)
+			leave_type_name="Test Leave Validation", doctype="Leave Type", allow_negative=False
 		).insert()
 
 		employee = get_employee()
@@ -165,16 +94,14 @@ class TestLeaveApplication(HRMSTestSuite):
 		first_sunday = get_first_sunday(self.holiday_list, for_date=get_year_start(date))
 
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type.name,
-				from_date=add_days(first_sunday, 1),
-				to_date=add_days(first_sunday, 4),
-				company="_Test Company",
-				status="Approved",
-				leave_approver="test@example.com",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type.name,
+			from_date=add_days(first_sunday, 1),
+			to_date=add_days(first_sunday, 4),
+			company="_Test Company",
+			status="Approved",
+			leave_approver="test@example.com",
 		)
 		# Application period cannot be outside leave allocation period
 		self.assertRaises(frappe.ValidationError, leave_application.insert)
@@ -184,16 +111,14 @@ class TestLeaveApplication(HRMSTestSuite):
 		)
 
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type.name,
-				from_date=add_days(first_sunday, -10),
-				to_date=add_days(first_sunday, 1),
-				company="_Test Company",
-				status="Approved",
-				leave_approver="test@example.com",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type.name,
+			from_date=add_days(first_sunday, -10),
+			to_date=add_days(first_sunday, 1),
+			company="_Test Company",
+			status="Approved",
+			leave_approver="test@example.com",
 		)
 
 		# Application period cannot be across two allocation records
@@ -204,7 +129,7 @@ class TestLeaveApplication(HRMSTestSuite):
 		# CASE 1: Validation when allow negative is disabled
 		frappe.delete_doc_if_exists("Leave Type", "Test Leave Validation", force=1)
 		leave_type = frappe.get_doc(
-			dict(leave_type_name="Test Leave Validation", doctype="Leave Type", allow_negative=False)
+			leave_type_name="Test Leave Validation", doctype="Leave Type", allow_negative=False
 		).insert()
 
 		employee = get_employee()
@@ -219,16 +144,14 @@ class TestLeaveApplication(HRMSTestSuite):
 			leaves=2,
 		)
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type.name,
-				from_date=add_days(first_sunday, 1),
-				to_date=add_days(first_sunday, 3),
-				company="_Test Company",
-				status="Approved",
-				leave_approver="test@example.com",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type.name,
+			from_date=add_days(first_sunday, 1),
+			to_date=add_days(first_sunday, 3),
+			company="_Test Company",
+			status="Approved",
+			leave_approver="test@example.com",
 		)
 		self.assertRaises(InsufficientLeaveBalanceError, leave_application.insert)
 
@@ -244,12 +167,10 @@ class TestLeaveApplication(HRMSTestSuite):
 		# creates separate leave ledger entries
 		frappe.delete_doc_if_exists("Leave Type", "Test Leave Validation", force=1)
 		leave_type = frappe.get_doc(
-			dict(
-				leave_type_name="Test Leave Validation",
-				doctype="Leave Type",
-				allow_negative=True,
-				include_holiday=True,
-			)
+			leave_type_name="Test Leave Validation",
+			doctype="Leave Type",
+			allow_negative=True,
+			include_holiday=True,
 		).insert()
 
 		employee = get_employee()
@@ -308,8 +229,8 @@ class TestLeaveApplication(HRMSTestSuite):
 
 	def test_overwrite_attendance(self):
 		"""check attendance is automatically created on leave approval"""
-		make_allocation_record()
-		application = self.get_application(self.leave_applications[0])
+		# make_allocation_record()
+		application = self.get_application(self.leave_application)
 		application.status = "Approved"
 		application.from_date = "2018-01-01"
 		application.to_date = "2018-01-03"
@@ -337,7 +258,7 @@ class TestLeaveApplication(HRMSTestSuite):
 		mark_attendance("_T-Employee-00001", "2023-01-02", "Absent")
 
 		make_allocation_record(from_date="2023-01-01", to_date="2023-12-31")
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.status = "Approved"
 		application.from_date = "2023-01-02"
 		application.to_date = "2023-01-02"
@@ -361,7 +282,7 @@ class TestLeaveApplication(HRMSTestSuite):
 		# Case 1: leave type with 'Include holidays within leaves as leaves' enabled
 		frappe.delete_doc_if_exists("Leave Type", "Test Include Holidays", force=1)
 		leave_type = frappe.get_doc(
-			dict(leave_type_name="Test Include Holidays", doctype="Leave Type", include_holiday=True)
+			leave_type_name="Test Include Holidays", doctype="Leave Type", include_holiday=True
 		).insert()
 
 		date = getdate()
@@ -434,65 +355,61 @@ class TestLeaveApplication(HRMSTestSuite):
 
 		from frappe.utils.user import add_role
 
-		add_role("test@example.com", "HR User")
+		add_role("test1@example.com", "HR User")
 		clear_user_permissions_for_doctype("Employee")
 
 		frappe.db.set_value(
 			"Department", "_Test Department - _TC", "leave_block_list", "_Test Leave Block List"
 		)
 
-		make_allocation_record()
-
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.insert()
 		application.reload()
 		application.status = "Approved"
 		self.assertRaises(LeaveDayBlockedError, application.submit)
 
-		frappe.set_user("test@example.com")
+		frappe.set_user("test1@example.com")
 
-		# clear other applications
-		frappe.db.sql("delete from `tabLeave Application`")
-
-		application = self.get_application(self.leave_applications[0])
-		self.assertTrue(application.insert())
+		application.reload()
+		application.status = "Approved"
+		self.assertTrue(application.submit())
 
 	def test_overlap(self):
 		self._clear_roles()
-		self._clear_applications()
+		# self._clear_applications()
 
 		from frappe.utils.user import add_role
 
 		add_role("test@example.com", "Employee")
 		frappe.set_user("test@example.com")
 
-		make_allocation_record()
+		# make_allocation_record()
 
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.insert()
 
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		self.assertRaises(OverlapError, application.insert)
 
 	def test_overlap_with_half_day_1(self):
 		self._clear_roles()
-		self._clear_applications()
+		# self._clear_applications()
 
 		from frappe.utils.user import add_role
 
 		add_role("test@example.com", "Employee")
 		frappe.set_user("test@example.com")
 
-		make_allocation_record()
+		# make_allocation_record()
 
 		# leave from 1-5, half day on 3rd
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.half_day = 1
 		application.half_day_date = "2013-01-03"
 		application.insert()
 
 		# Apply again for a half day leave on 3rd
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.from_date = "2013-01-03"
 		application.to_date = "2013-01-03"
 		application.half_day = 1
@@ -500,7 +417,7 @@ class TestLeaveApplication(HRMSTestSuite):
 		application.insert()
 
 		# Apply again for a half day leave on 3rd
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.from_date = "2013-01-03"
 		application.to_date = "2013-01-03"
 		application.half_day = 1
@@ -510,7 +427,7 @@ class TestLeaveApplication(HRMSTestSuite):
 
 	def test_overlap_with_half_day_2(self):
 		self._clear_roles()
-		self._clear_applications()
+		# self._clear_applications()
 
 		from frappe.utils.user import add_role
 
@@ -518,14 +435,14 @@ class TestLeaveApplication(HRMSTestSuite):
 
 		frappe.set_user("test@example.com")
 
-		make_allocation_record()
+		# make_allocation_record()
 
 		# leave from 1-5, no half day
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.insert()
 
 		# Apply again for a half day leave on 1st
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.half_day = 1
 		application.half_day_date = application.from_date
 
@@ -533,7 +450,7 @@ class TestLeaveApplication(HRMSTestSuite):
 
 	def test_overlap_with_half_day_3(self):
 		self._clear_roles()
-		self._clear_applications()
+		# self._clear_applications()
 
 		from frappe.utils.user import add_role
 
@@ -541,16 +458,16 @@ class TestLeaveApplication(HRMSTestSuite):
 
 		frappe.set_user("test@example.com")
 
-		make_allocation_record()
+		# make_allocation_record()
 
 		# leave from 1-5, half day on 5th
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.half_day = 1
 		application.half_day_date = "2013-01-05"
 		application.insert()
 
 		# Apply leave from 4-7, half day on 5th
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.from_date = "2013-01-04"
 		application.to_date = "2013-01-07"
 		application.half_day = 1
@@ -559,16 +476,55 @@ class TestLeaveApplication(HRMSTestSuite):
 		self.assertRaises(OverlapError, application.insert)
 
 		# Apply leave from 5-7, half day on 5th
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.from_date = "2013-01-05"
 		application.to_date = "2013-01-07"
 		application.half_day = 1
 		application.half_day_date = "2013-01-05"
 		application.insert()
 
+	def test_overlap_with_half_day_on_today(self):
+		from erpnext.setup.doctype.employee.employee import get_holiday_list_for_employee
+
+		self._clear_roles()
+
+		from frappe.utils.user import add_role
+
+		# a NULL half_day_date on the full day leave coerces to today (getdate(None)), so
+		# the overlap must be exercised on today itself; make today a working day so the
+		# test still holds when the suite runs on a weekend
+		holiday_list = get_holiday_list_for_employee(get_employee().name)
+		frappe.db.delete("Holiday", {"parent": holiday_list, "holiday_date": nowdate()})
+
+		add_role("test@example.com", "Employee")
+		frappe.set_user("test@example.com")
+
+		# allocate leave covering today so the applications aren't rejected for
+		# being outside the allocation period
+		date = getdate()
+		make_allocation_record(
+			employee=get_employee().name,
+			leave_type="_Test Leave Type",
+			from_date=get_year_start(date),
+			to_date=get_year_ending(date),
+		)
+
+		# full day leave on today (half_day_date stays NULL)
+		application = self.get_application(self.leave_application)
+		application.from_date = application.to_date = nowdate()
+		application.insert()
+
+		# a half day leave on the same day must overlap the existing full day leave
+		application = self.get_application(self.leave_application)
+		application.from_date = application.to_date = nowdate()
+		application.half_day = 1
+		application.half_day_date = nowdate()
+
+		self.assertRaises(OverlapError, application.insert)
+
 	@assign_holiday_list("Salary Slip Test Holiday List", "_Test Company")
 	def test_optional_leave(self):
-		leave_period = get_leave_period()
+		leave_period = get_leave_period(current=True)
 		today = nowdate()
 		holiday_list = "Test Holiday List for Optional Holiday"
 		employee = get_employee()
@@ -578,36 +534,30 @@ class TestLeaveApplication(HRMSTestSuite):
 
 		if not frappe.db.exists("Holiday List", holiday_list):
 			frappe.get_doc(
-				dict(
-					doctype="Holiday List",
-					holiday_list_name=holiday_list,
-					from_date=add_months(today, -6),
-					to_date=add_months(today, 6),
-					holidays=[dict(holiday_date=optional_leave_date, description="Test")],
-				)
+				doctype="Holiday List",
+				holiday_list_name=holiday_list,
+				from_date=add_months(today, -6),
+				to_date=add_months(today, 6),
+				holidays=[dict(holiday_date=optional_leave_date, description="Test")],
 			).insert()
 
 		frappe.db.set_value("Leave Period", leave_period.name, "optional_holiday_list", holiday_list)
 		leave_type = "Test Optional Type"
 		if not frappe.db.exists("Leave Type", leave_type):
-			frappe.get_doc(
-				dict(leave_type_name=leave_type, doctype="Leave Type", is_optional_leave=1)
-			).insert()
+			frappe.get_doc(leave_type_name=leave_type, doctype="Leave Type", is_optional_leave=1).insert()
 
 		allocate_leaves(employee, leave_period, leave_type, 10)
 
 		date = add_days(first_sunday, 2)
 
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				company="_Test Company",
-				description="_Test Reason",
-				leave_type=leave_type,
-				from_date=date,
-				to_date=date,
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			company="_Test Company",
+			description="_Test Reason",
+			leave_type=leave_type,
+			from_date=date,
+			to_date=date,
 		)
 
 		# can only apply on optional holidays
@@ -623,10 +573,10 @@ class TestLeaveApplication(HRMSTestSuite):
 
 	def test_leaves_allowed(self):
 		employee = get_employee()
-		leave_period = get_leave_period()
+		leave_period = get_leave_period(current=True)
 		frappe.delete_doc_if_exists("Leave Type", "Test Leave Type", force=1)
 		leave_type = frappe.get_doc(
-			dict(leave_type_name="Test Leave Type", doctype="Leave Type", max_leaves_allowed=5)
+			leave_type_name="Test Leave Type", doctype="Leave Type", max_leaves_allowed=5
 		).insert()
 
 		date = add_days(nowdate(), -7)
@@ -634,81 +584,71 @@ class TestLeaveApplication(HRMSTestSuite):
 		allocate_leaves(employee, leave_period, leave_type.name, 5)
 
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type.name,
-				description="_Test Reason",
-				from_date=date,
-				to_date=add_days(date, 2),
-				company="_Test Company",
-				docstatus=1,
-				status="Approved",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type.name,
+			description="_Test Reason",
+			from_date=date,
+			to_date=add_days(date, 2),
+			company="_Test Company",
+			docstatus=1,
+			status="Approved",
 		)
 		leave_application.submit()
 
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type.name,
-				description="_Test Reason",
-				from_date=add_days(date, 4),
-				to_date=add_days(date, 8),
-				company="_Test Company",
-				docstatus=1,
-				status="Approved",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type.name,
+			description="_Test Reason",
+			from_date=add_days(date, 4),
+			to_date=add_days(date, 8),
+			company="_Test Company",
+			docstatus=1,
+			status="Approved",
 		)
 		self.assertRaises(frappe.ValidationError, leave_application.insert)
 
 	def test_applicable_after(self):
 		employee = get_employee()
-		leave_period = get_leave_period()
-		frappe.delete_doc_if_exists("Leave Type", "Test Leave Type", force=1)
+		leave_period = get_leave_period(current=True)
+
 		leave_type = frappe.get_doc(
-			dict(leave_type_name="Test Leave Type", doctype="Leave Type", applicable_after=15)
+			leave_type_name="Test Leave Type", doctype="Leave Type", applicable_after=15
 		).insert()
 		date = add_days(nowdate(), -7)
 		frappe.db.set_value("Employee", employee.name, "date_of_joining", date)
 		allocate_leaves(employee, leave_period, leave_type.name, 10)
 
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type.name,
-				description="_Test Reason",
-				from_date=date,
-				to_date=add_days(date, 4),
-				company="_Test Company",
-				docstatus=1,
-				status="Approved",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type.name,
+			description="_Test Reason",
+			from_date=date,
+			to_date=add_days(date, 4),
+			company="_Test Company",
+			docstatus=1,
+			status="Approved",
 		)
 
 		self.assertRaises(frappe.ValidationError, leave_application.insert)
 
 		frappe.delete_doc_if_exists("Leave Type", "Test Leave Type 1", force=1)
-		leave_type_1 = frappe.get_doc(
-			dict(leave_type_name="Test Leave Type 1", doctype="Leave Type")
-		).insert()
+		leave_type_1 = frappe.get_doc(leave_type_name="Test Leave Type 1", doctype="Leave Type").insert()
 
 		allocate_leaves(employee, leave_period, leave_type_1.name, 10)
 
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type_1.name,
-				description="_Test Reason",
-				from_date=date,
-				to_date=add_days(date, 4),
-				company="_Test Company",
-				docstatus=1,
-				status="Approved",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type_1.name,
+			description="_Test Reason",
+			from_date=date,
+			to_date=add_days(date, 4),
+			company="_Test Company",
+			docstatus=1,
+			status="Approved",
 		)
 
 		self.assertTrue(leave_application.insert())
@@ -716,15 +656,13 @@ class TestLeaveApplication(HRMSTestSuite):
 
 	def test_max_continuous_leaves(self):
 		employee = get_employee()
-		leave_period = get_leave_period()
+		leave_period = get_leave_period(current=True)
 		frappe.delete_doc_if_exists("Leave Type", "Test Leave Type", force=1)
 		leave_type = frappe.get_doc(
-			dict(
-				leave_type_name="Test Leave Type",
-				doctype="Leave Type",
-				max_leaves_allowed=15,
-				max_continuous_days_allowed=3,
-			)
+			leave_type_name="Test Leave Type",
+			doctype="Leave Type",
+			max_leaves_allowed=15,
+			max_continuous_days_allowed=3,
 		).insert()
 
 		date = add_days(nowdate(), -7)
@@ -732,17 +670,15 @@ class TestLeaveApplication(HRMSTestSuite):
 		allocate_leaves(employee, leave_period, leave_type.name, 10)
 
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type.name,
-				description="_Test Reason",
-				from_date=date,
-				to_date=add_days(date, 4),
-				company="_Test Company",
-				docstatus=1,
-				status="Approved",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type.name,
+			description="_Test Reason",
+			from_date=date,
+			to_date=add_days(date, 4),
+			company="_Test Company",
+			docstatus=1,
+			status="Approved",
 		)
 
 		self.assertRaises(frappe.ValidationError, leave_application.insert)
@@ -751,11 +687,9 @@ class TestLeaveApplication(HRMSTestSuite):
 	def test_max_consecutive_leaves_across_leave_applications(self):
 		employee = get_employee()
 		leave_type = frappe.get_doc(
-			dict(
-				leave_type_name="Test Consecutive Leave Type",
-				doctype="Leave Type",
-				max_continuous_days_allowed=10,
-			)
+			leave_type_name="Test Consecutive Leave Type",
+			doctype="Leave Type",
+			max_continuous_days_allowed=10,
 		).insert()
 		make_allocation_record(
 			employee=employee.name, leave_type=leave_type.name, from_date="2013-01-01", to_date="2013-12-31"
@@ -763,43 +697,37 @@ class TestLeaveApplication(HRMSTestSuite):
 
 		# before
 		frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type.name,
-				from_date="2013-01-30",
-				to_date="2013-02-03",
-				company="_Test Company",
-				status="Approved",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type.name,
+			from_date="2013-01-30",
+			to_date="2013-02-03",
+			company="_Test Company",
+			status="Approved",
 		).insert()
 
 		# after
 		frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type.name,
-				from_date="2013-02-06",
-				to_date="2013-02-10",
-				company="_Test Company",
-				status="Approved",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type.name,
+			from_date="2013-02-06",
+			to_date="2013-02-10",
+			company="_Test Company",
+			status="Approved",
 		).insert()
 
 		# current
 		from_date = getdate("2013-02-04")
 		to_date = getdate("2013-02-05")
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type.name,
-				from_date=from_date,
-				to_date=to_date,
-				company="_Test Company",
-				status="Approved",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type.name,
+			from_date=from_date,
+			to_date=to_date,
+			company="_Test Company",
+			status="Approved",
 		)
 
 		# 11 consecutive leaves
@@ -827,32 +755,28 @@ class TestLeaveApplication(HRMSTestSuite):
 
 		leave_type = "Sick Leave"
 		if not frappe.db.exists("Leave Type", leave_type):
-			frappe.get_doc(dict(leave_type_name=leave_type, doctype="Leave Type")).insert()
+			frappe.get_doc(leave_type_name=leave_type, doctype="Leave Type").insert()
 
 		allocation = frappe.get_doc(
-			dict(
-				doctype="Leave Allocation",
-				employee=employee.name,
-				leave_type=leave_type,
-				from_date="2018-10-01",
-				to_date="2018-10-10",
-				new_leaves_allocated=1,
-			)
+			doctype="Leave Allocation",
+			employee=employee.name,
+			leave_type=leave_type,
+			from_date="2018-10-01",
+			to_date="2018-10-10",
+			new_leaves_allocated=1,
 		)
 		allocation.insert(ignore_permissions=True)
 		allocation.submit()
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type,
-				description="_Test Reason",
-				from_date="2018-10-02",
-				to_date="2018-10-02",
-				company="_Test Company",
-				status="Approved",
-				leave_approver="test@example.com",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type,
+			description="_Test Reason",
+			from_date="2018-10-02",
+			to_date="2018-10-02",
+			company="_Test Company",
+			status="Approved",
+			leave_approver="test@example.com",
 		)
 		self.assertTrue(leave_application.insert())
 		leave_application.submit()
@@ -894,6 +818,7 @@ class TestLeaveApplication(HRMSTestSuite):
 		leave_application.cancel()
 		self.assertFalse(frappe.db.exists("Leave Ledger Entry", {"transaction_name": leave_application.name}))
 
+	@assign_holiday_list("Holiday List w/o Weekly Offs", "_Test Company")
 	def test_ledger_entry_creation_on_intermediate_allocation_expiry(self):
 		employee = get_employee()
 		leave_type = create_leave_type(
@@ -905,20 +830,22 @@ class TestLeaveApplication(HRMSTestSuite):
 
 		create_carry_forwarded_allocation(employee, leave_type)
 
+		half_day_date = add_days(nowdate(), -3)
+		from_date = add_days(half_day_date, 0)
+		to_date = add_days(half_day_date, 10)
+
 		leave_application = frappe.get_doc(
-			dict(
-				doctype="Leave Application",
-				employee=employee.name,
-				leave_type=leave_type.name,
-				from_date=add_days(nowdate(), -3),
-				to_date=add_days(nowdate(), 7),
-				half_day=1,
-				half_day_date=add_days(nowdate(), -3),
-				description="_Test Reason",
-				company="_Test Company",
-				docstatus=1,
-				status="Approved",
-			)
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type=leave_type.name,
+			from_date=from_date,
+			to_date=to_date,
+			half_day=1,
+			half_day_date=half_day_date,
+			description="_Test Reason",
+			company="_Test Company",
+			docstatus=1,
+			status="Approved",
 		)
 		leave_application.submit()
 
@@ -930,7 +857,7 @@ class TestLeaveApplication(HRMSTestSuite):
 		self.assertEqual(leave_ledger_entry[0].employee, leave_application.employee)
 		self.assertEqual(leave_ledger_entry[0].leave_type, leave_application.leave_type)
 		self.assertEqual(leave_ledger_entry[0].leaves, -8.5)
-		self.assertEqual(leave_ledger_entry[1].leaves, -2)
+		self.assertEqual(leave_ledger_entry[1].leaves, -2.0)
 
 	def test_leave_application_creation_after_expiry(self):
 		# test leave balance for carry forwarded allocation
@@ -961,9 +888,7 @@ class TestLeaveApplication(HRMSTestSuite):
 		employee.save()
 		self.assertTrue("Leave Approver" in frappe.get_roles(user))
 
-		make_allocation_record(employee.name)
-
-		application = self.get_application(self.leave_applications[0])
+		application = self.get_application(self.leave_application)
 		application.from_date = "2018-01-01"
 		application.to_date = "2018-01-03"
 		application.leave_approver = user
@@ -990,6 +915,26 @@ class TestLeaveApplication(HRMSTestSuite):
 		employee.reload()
 		employee.leave_approver = ""
 		employee.save()
+
+	def test_leave_approver_mandatory(self):
+		frappe.db.set_single_value("HR Settings", "leave_approver_mandatory_in_leave_application", 1)
+
+		employee = get_employee()
+		application = frappe.get_doc(
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type="_Test Leave Type",
+			from_date="2014-06-01",
+			to_date="2014-06-02",
+			posting_date="2014-05-30",
+			description="_Test Reason",
+			company="_Test Company",
+		)
+		self.assertRaises(frappe.ValidationError, application.insert)
+
+		application.leave_approver = "test@example.com"
+		application.insert()
+		self.assertEqual(application.leave_approver_name, frappe.utils.get_fullname("test@example.com"))
 
 	def test_self_leave_approval_allowed(self):
 		frappe.db.set_single_value("HR Settings", "prevent_self_leave_approval", 0)
@@ -1044,7 +989,7 @@ class TestLeaveApplication(HRMSTestSuite):
 		add_role(leave_approver, "Leave Approver")
 
 		make_allocation_record(employee.name)
-		application = application = frappe.get_doc(
+		application = frappe.get_doc(
 			doctype="Leave Application",
 			employee=employee.name,
 			leave_type="_Test Leave Type",
@@ -1057,12 +1002,13 @@ class TestLeaveApplication(HRMSTestSuite):
 		)
 		application.insert()
 		application.status = "Approved"
-
 		frappe.set_user(employee.user_id)
-		self.assertRaises(frappe.ValidationError, application.submit)
+		self.assertRaises(frappe.ValidationError, application.save)
 
 		frappe.set_user(leave_approver)
 		application.reload()
+		application.status = "Approved"
+		application.save()
 		application.submit()
 		self.assertEqual(1, application.docstatus)
 
@@ -1101,6 +1047,34 @@ class TestLeaveApplication(HRMSTestSuite):
 		self.assertEqual(leave_allocation["expired_leaves"], 0)
 		self.assertEqual(leave_allocation["leaves_pending_approval"], 1)
 		self.assertEqual(leave_allocation["remaining_leaves"], 26)
+
+	@assign_holiday_list("Salary Slip Test Holiday List", "_Test Company")
+	def test_half_day_date_cannot_be_holiday(self):
+		employee = get_employee()
+		date = getdate()
+		make_allocation_record(
+			employee=employee.name,
+			leave_type="_Test Leave Type",
+			from_date=get_year_start(date),
+			to_date=get_year_ending(date),
+		)
+
+		holiday_date = add_days(get_year_start(date), 1)
+		add_date_to_holiday_list(holiday_date, self.holiday_list)
+
+		leave_application = frappe.get_doc(
+			doctype="Leave Application",
+			employee=employee.name,
+			leave_type="_Test Leave Type",
+			from_date=holiday_date,
+			to_date=holiday_date,
+			half_day=1,
+			half_day_date=holiday_date,
+			company="_Test Company",
+			status="Approved",
+		)
+
+		self.assertRaises(frappe.ValidationError, leave_application.insert)
 
 	@assign_holiday_list("Holiday List w/o Weekly Offs", "_Test Company")
 	def test_leave_details_with_expired_cf_leaves(self):
@@ -1313,18 +1287,19 @@ class TestLeaveApplication(HRMSTestSuite):
 		)
 
 		create_carry_forwarded_allocation(employee, leave_type)
+		half_day_date = self.get_non_holiday_date(employee.name, nowdate())
 		# when existing attendance is half day
 		attendance_name = mark_attendance(
-			employee=employee.name, attendance_date=nowdate(), status="Half Day", half_day_status="Absent"
+			employee=employee.name, attendance_date=half_day_date, status="Half Day", half_day_status="Absent"
 		)
 		leave_application = make_leave_application(
 			employee.name,
-			nowdate(),
-			nowdate(),
+			half_day_date,
+			half_day_date,
 			leave_type.name,
 			submit=True,
 			half_day=1,
-			half_day_date=nowdate(),
+			half_day_date=half_day_date,
 		)
 		attendance = frappe.get_value(
 			"Attendance",
@@ -1346,17 +1321,19 @@ class TestLeaveApplication(HRMSTestSuite):
 		)
 
 		create_carry_forwarded_allocation(employee, leave_type)
+		half_day_date = self.get_non_holiday_date(employee.name, nowdate())
 		# when existing attendance is absent
-		attendance_name = mark_attendance(employee=employee.name, attendance_date=nowdate(), status="Absent")
-
+		attendance_name = mark_attendance(
+			employee=employee.name, attendance_date=half_day_date, status="Absent"
+		)
 		leave_application = make_leave_application(
 			employee.name,
-			add_days(nowdate(), -3),
-			add_days(nowdate(), 3),
+			add_days(half_day_date, -3),
+			add_days(half_day_date, 3),
 			leave_type.name,
 			submit=True,
 			half_day=1,
-			half_day_date=nowdate(),
+			half_day_date=half_day_date,
 		)
 		attendance = frappe.get_value(
 			"Attendance",
@@ -1379,34 +1356,35 @@ class TestLeaveApplication(HRMSTestSuite):
 		)
 		create_carry_forwarded_allocation(employee, leave_type)
 		# attendance from one half leave
+		half_day_date = self.get_non_holiday_date(employee.name, nowdate())
 		first_leave_application = make_leave_application(
 			employee.name,
-			nowdate(),
-			nowdate(),
+			half_day_date,
+			half_day_date,
 			leave_type.name,
 			submit=True,
 			half_day=1,
-			half_day_date=nowdate(),
+			half_day_date=half_day_date,
 		)
 		half_day_status_after_first_application = frappe.get_value(
 			"Attendance",
-			filters={"attendance_date": nowdate(), "leave_application": first_leave_application.name},
+			filters={"attendance_date": half_day_date, "leave_application": first_leave_application.name},
 			fieldname="half_day_status",
 		)
 		# default is present
 		self.assertEqual(half_day_status_after_first_application, "Present")
 		second_leave_application = make_leave_application(
 			employee.name,
-			nowdate(),
-			nowdate(),
+			half_day_date,
+			half_day_date,
 			leave_type.name,
 			submit=True,
 			half_day=1,
-			half_day_date=nowdate(),
+			half_day_date=half_day_date,
 		)
 		half_day_status_after_second_application = frappe.get_value(
 			"Attendance",
-			filters={"attendance_date": nowdate(), "leave_application": second_leave_application.name},
+			filters={"attendance_date": half_day_date, "leave_application": second_leave_application.name},
 			fieldname="half_day_status",
 		)
 		# the status should remain unchanged after creating second half day leave application
@@ -1498,12 +1476,146 @@ class TestLeaveApplication(HRMSTestSuite):
 		self.assertEqual(application.total_leave_days, 3)
 
 	def test_status_on_discard(self):
-		make_allocation_record()
-		application = self.get_application(self.leave_applications[0])
+		# make_allocation_record()
+		application = self.get_application(self.leave_application)
 		application.save()
 		application.discard()
 		application.reload()
 		self.assertEqual(application.status, "Cancelled")
+
+	def test_leave_access_control_flow(self):
+		leave_approver = "test_approver_access@example.com"
+		make_employee(leave_approver, "_Test Company")
+
+		employee_user = "test_leave_access@example.com"
+		employee = make_employee(employee_user, "_Test Company", leave_approver=leave_approver)
+		make_allocation_record(employee, from_date="2026-04-1", to_date="2027-03-31")
+
+		random_user = "unauth_user@example.com"
+		make_employee(random_user, "_Test Company")
+
+		frappe.set_user(employee_user)
+		leave_application = make_leave_application(
+			employee,
+			from_date="2026-04-11",
+			to_date="2026-04-11",
+			leave_type="_Test Leave Type",
+			status="Draft",
+			leave_approver=leave_approver,
+			submit=False,
+		)
+
+		# Unauthorized user should not access leave data
+		frappe.set_user(random_user)
+		doc = frappe.get_doc("Leave Application", leave_application.name)
+		self.assertRaises(frappe.PermissionError, doc.check_permission, "read")
+		self.assertRaises(
+			frappe.PermissionError,
+			get_leave_details,
+			employee,
+			leave_application.from_date,
+		)
+
+		frappe.set_user(leave_approver)
+		leave_application.status = "Approved"
+		leave_application.submit()
+		self.assertEqual(leave_application.docstatus, 1)
+
+	def test_leave_approver_with_restricted_employee_access(self):
+		permitted_employee = make_employee(
+			"test_employee_with_permission@example.com",
+			"_Test Company",
+		)
+		leave_approver = "approver_restricted@example.com"
+		make_employee(leave_approver, "_Test Company")
+		add_user_permission("Employee", permitted_employee, leave_approver)
+
+		target_employee_user = "employee_without_user_perm_for_leave_approver@example.com"
+		target_employee = make_employee(target_employee_user, "_Test Company", leave_approver=leave_approver)
+		make_allocation_record(target_employee, from_date="2026-04-01", to_date="2027-03-31")
+
+		frappe.set_user(target_employee_user)
+		leave_application = make_leave_application(
+			target_employee,
+			from_date="2026-04-20",
+			to_date="2026-04-20",
+			leave_type="_Test Leave Type",
+			status="Draft",
+			leave_approver=leave_approver,
+			submit=False,
+		)
+
+		# Approver not having access to target employee master but can approve leave
+		frappe.set_user(leave_approver)
+		doc_employee = frappe.get_doc("Employee", target_employee)
+		self.assertRaises(
+			frappe.PermissionError,
+			doc_employee.check_permission,
+			"read",
+		)
+
+		leave_application.status = "Approved"
+		leave_application.submit()
+		self.assertEqual(leave_application.docstatus, 1)
+
+	def test_leave_access_for_workflow_reviewer_without_employee_permission(self):
+		reviewer_user = "reviewer_without_employee_access@example.com"
+		reviewer_employee = make_employee(reviewer_user, "_Test Company")
+		add_user_permission("Employee", reviewer_employee, reviewer_user, hide_descendants=1)
+
+		target_employee_user = "employee_reviewed_by_workflow@example.com"
+		target_employee = make_employee(target_employee_user, "_Test Company")
+		make_allocation_record(target_employee, from_date="2026-04-01", to_date="2027-03-31")
+
+		frappe.set_user(target_employee_user)
+		leave_application = make_leave_application(
+			target_employee,
+			from_date="2026-04-20",
+			to_date="2026-04-20",
+			leave_type="_Test Leave Type",
+			status="Draft",
+			submit=False,
+		)
+		# simulates access granted via workflow review, without a leave_approver
+		frappe.share.add_docshare("Leave Application", leave_application.name, reviewer_user, read=1)
+
+		frappe.set_user(reviewer_user)
+		self.assertRaises(
+			frappe.PermissionError,
+			frappe.get_doc("Employee", target_employee).check_permission,
+			"read",
+		)
+		self.assertRaises(
+			frappe.PermissionError,
+			get_leave_details,
+			target_employee,
+			leave_application.from_date,
+		)
+
+		leave_details = get_leave_details(
+			target_employee,
+			leave_application.from_date,
+			leave_application=leave_application.name,
+		)
+		self.assertTrue(leave_details["leave_allocation"])
+
+		# a leave application shared with the reviewer must not unlock a different employee's data
+		make_allocation_record(reviewer_employee, from_date="2026-04-01", to_date="2027-03-31")
+		own_leave_application = make_leave_application(
+			reviewer_employee,
+			from_date="2026-04-21",
+			to_date="2026-04-21",
+			leave_type="_Test Leave Type",
+			status="Draft",
+			submit=False,
+		)
+		self.assertRaises(
+			frappe.PermissionError,
+			get_leave_details,
+			target_employee,
+			leave_application.from_date,
+			leave_application=own_leave_application.name,
+		)
 
 
 def create_carry_forwarded_allocation(employee, leave_type, date=None):
@@ -1559,9 +1671,9 @@ def get_employee():
 	return frappe.get_doc("Employee", "_T-Employee-00001")
 
 
-def get_leave_period():
+def get_leave_period(current=False):
 	leave_period_name = frappe.db.get_value("Leave Period", {"company": "_Test Company"})
-	if leave_period_name:
+	if not current and leave_period_name:
 		return frappe.get_doc("Leave Period", leave_period_name)
 	else:
 		return frappe.get_doc(

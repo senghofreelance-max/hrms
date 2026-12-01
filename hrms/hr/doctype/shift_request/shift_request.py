@@ -18,12 +18,33 @@ class OverlappingShiftRequestError(frappe.ValidationError):
 
 
 class ShiftRequest(Document, PWANotificationsMixin):
+	# begin: auto-generated types
+	# This code is auto-generated. Do not modify anything in this block.
+
+	from typing import TYPE_CHECKING
+
+	if TYPE_CHECKING:
+		from frappe.types import DF
+
+		amended_from: DF.Link | None
+		approver: DF.Link
+		company: DF.Link
+		department: DF.Link | None
+		employee: DF.Link
+		employee_name: DF.Data | None
+		from_date: DF.Date
+		shift_type: DF.Link
+		status: DF.Literal["Draft", "Approved", "Rejected"]
+		to_date: DF.Date | None
+	# end: auto-generated types
+
 	def validate(self):
 		validate_active_employee(self.employee)
 		self.validate_from_to_dates("from_date", "to_date")
 		self.validate_overlapping_shift_requests()
 		self.validate_approver()
 		self.validate_default_shift()
+		self.validate_status_change()
 
 	def on_update(self):
 		share_doc_with_approver(self, self.approver)
@@ -85,9 +106,14 @@ class ShiftRequest(Document, PWANotificationsMixin):
 	def validate_approver(self):
 		department = frappe.get_value("Employee", self.employee, "department")
 		shift_approver = frappe.get_value("Employee", self.employee, "shift_request_approver")
-		approvers = frappe.db.sql(
-			"""select approver from `tabDepartment Approver` where parent= %s and parentfield = 'shift_request_approver'""",
-			(department),
+		dept_approver = frappe.qb.DocType("Department Approver")
+		approvers = (
+			frappe.qb.from_(dept_approver)
+			.select(dept_approver.approver)
+			.where(
+				(dept_approver.parent == department) & (dept_approver.parentfield == "shift_request_approver")
+			)
+			.run()
 		)
 		approvers = [approver[0] for approver in approvers]
 		approvers.append(shift_approver)
@@ -113,6 +139,7 @@ class ShiftRequest(Document, PWANotificationsMixin):
 			.where(
 				(shift.employee == self.employee)
 				& (shift.docstatus < 2)
+				& (shift.status != "Rejected")
 				& (shift.name != self.name)
 				& ((shift.to_date >= self.from_date) | (shift.to_date.isnull()))
 			)
@@ -134,3 +161,13 @@ class ShiftRequest(Document, PWANotificationsMixin):
 		)
 
 		frappe.throw(msg, title=_("Overlapping Shift Requests"), exc=OverlappingShiftRequestError)
+
+	def validate_status_change(self):
+		if frappe.has_permission("Shift Request", "submit", self):
+			return
+
+		if self.status != "Draft":
+			frappe.throw(
+				_("You do not have permission to change the Status of a Shift Request."),
+				frappe.PermissionError,
+			)
